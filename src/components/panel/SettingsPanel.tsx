@@ -544,6 +544,7 @@ export default function SettingsPanel({
     rawPreprocessingColorNr: appSettings?.rawPreprocessingColorNr ?? 0.5,
     rawPreprocessingSharpening: appSettings?.rawPreprocessingSharpening ?? 0.35,
     applyPreprocessingToNonRaws: appSettings?.applyPreprocessingToNonRaws ?? false,
+    storagePerformance: appSettings?.storagePerformance ?? 'fast',
   });
   const [restartRequired, setRestartRequired] = useState(false);
   const [activeCategory, setActiveCategory] = useState('general');
@@ -651,6 +652,7 @@ export default function SettingsPanel({
       rawPreprocessingColorNr: appSettings?.rawPreprocessingColorNr ?? 0.5,
       rawPreprocessingSharpening: appSettings?.rawPreprocessingSharpening ?? 0.35,
       applyPreprocessingToNonRaws: appSettings?.applyPreprocessingToNonRaws ?? false,
+      storagePerformance: appSettings?.storagePerformance ?? 'fast',
     });
     setRestartRequired(false);
   }, [appSettings]);
@@ -1829,6 +1831,21 @@ export default function SettingsPanel({
                         onChange={(value: any) => handleProcessingSettingChange('thumbnailResolution', value)}
                         options={thumbnailResolutions}
                         value={processingSettings.thumbnailResolution}
+                        triggerClassName="bg-bg-primary"
+                      />
+                    </SettingItem>
+
+                    <SettingItem
+                      label="Storage Performance"
+                      description="Set this to Slow if your photos are on a hard drive (HDD), a network share, or a cloud-mounted folder (Proton Drive, OneDrive, Dropbox, iCloud). Slow mode forces a single thumbnail worker to avoid disk seek thrashing, skips Sony Kelvin extraction during library scans (Kelvin is still read when you open an image), and dramatically speeds up loading individual photos when the library is still indexing. SSD/NVMe users should leave this on Fast."
+                    >
+                      <Dropdown
+                        onChange={(value: any) => handleProcessingSettingChange('storagePerformance', value)}
+                        options={[
+                          { value: 'fast', label: 'Fast (SSD / NVMe)' },
+                          { value: 'slow', label: 'Slow (HDD / Network / Cloud)' },
+                        ]}
+                        value={processingSettings.storagePerformance}
                         triggerClassName="bg-bg-primary"
                       />
                     </SettingItem>

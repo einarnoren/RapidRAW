@@ -202,6 +202,7 @@ export interface AppSettings {
   folderIcons?: Record<string, string>;
   exifOverlay?: ExifOverlay;
   language?: string;
+  storagePerformance?: 'fast' | 'slow';
 }
 
 export interface BrushSettings {

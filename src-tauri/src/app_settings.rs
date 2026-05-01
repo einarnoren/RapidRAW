@@ -412,6 +412,8 @@ pub struct AppSettings {
     pub exif_overlay: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
+    #[serde(default)]
+    pub storage_performance: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -497,6 +499,7 @@ impl Default for AppSettings {
             apply_preprocessing_to_non_raws: Some(false),
             exif_overlay: Some("off".to_string()),
             language: Some("en".to_string()),
+            storage_performance: Some("fast".to_string()),
         }
     }
 }
