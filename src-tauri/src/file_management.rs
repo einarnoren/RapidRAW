@@ -3456,6 +3456,12 @@ pub fn extract_xmp_tags(content: &str) -> Vec<String> {
     tags
 }
 
+// RapidRAW's "EV Shift" slider value is divided by this factor (matches
+// SCALES.exposure in image_processing.rs) before being applied as 2^stops.
+// Lightroom's crs:Exposure2012 is a literal stop value, so converting
+// between the two requires multiplying/dividing by this factor.
+const EXPOSURE_SCALE_FACTOR: f64 = 0.8;
+
 pub fn sync_metadata_from_xmp(source_path: &Path, metadata: &mut ImageMetadata) -> bool {
     let xmp_path = source_path.with_extension("xmp");
     let xmp_path_upper = source_path.with_extension("XMP");
@@ -3509,6 +3515,40 @@ pub fn sync_metadata_from_xmp(source_path: &Path, metadata: &mut ImageMetadata) 
         if current_tags.len() != original_len || (had_no_tags && !current_tags.is_empty()) {
             metadata.tags = Some(current_tags);
             changed = true;
+        }
+
+        let adjustments_empty = metadata.adjustments.is_null()
+            || metadata
+                .adjustments
+                .as_object()
+                .map(|o| o.is_empty())
+                .unwrap_or(false);
+        if adjustments_empty {
+            if let Ok(preset) = preset_converter::convert_xmp_to_preset(&content) {
+                if let Some(obj) = preset.adjustments.as_object() {
+                    if !obj.is_empty() {
+                        metadata.adjustments = preset.adjustments.clone();
+                        if let Some(adj) = metadata.adjustments.as_object_mut() {
+                            adj.insert(
+                                "rating".to_string(),
+                                serde_json::json!(metadata.rating),
+                            );
+                            // Lightroom's crs:Exposure2012 is a literal EV-stop value.
+                            // RapidRAW's "EV Shift" slider stores a raw value that gets
+                            // divided by SCALES.exposure (0.8) before being applied as
+                            // 2^stops, so we must pre-multiply to land on the same
+                            // actual stops Lightroom applied.
+                            if let Some(exposure) = adj.get("exposure").and_then(|v| v.as_f64()) {
+                                adj.insert(
+                                    "exposure".to_string(),
+                                    serde_json::json!(exposure * EXPOSURE_SCALE_FACTOR),
+                                );
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
         }
     }
     changed
@@ -3625,6 +3665,117 @@ pub fn sync_metadata_to_xmp(source_path: &Path, metadata: &ImageMetadata, create
             }
         }
 
+        content = write_adjustments_to_xmp(content, metadata);
+
         let _ = fs::write(&xmp_file, content);
     }
+}
+
+fn write_adjustments_to_xmp(mut content: String, metadata: &ImageMetadata) -> String {
+    let adj = &metadata.adjustments;
+    if adj.is_null() {
+        return content;
+    }
+
+    // Ensure crs namespace is declared on rdf:Description
+    let crs_ns = r#"xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/""#;
+    if !content.contains("xmlns:crs") {
+        if let Some(desc_pos) = content.find("<rdf:Description") {
+            if let Some(end_of_tag_start) = content[desc_pos..].find(|c| c == '>' || c == '/') {
+                let insert_at = desc_pos + end_of_tag_start;
+                content.insert_str(insert_at, &format!("\n    {}", crs_ns));
+            }
+        }
+    }
+
+    // Exposure2012 is a literal EV-stop value in XMP; RapidRAW divides its
+    // stored "EV Shift" value by EXPOSURE_SCALE_FACTOR before applying it as
+    // 2^stops, so reverse that here to write back the equivalent stop value.
+    if let Some(val) = adj.get("exposure").and_then(|v| v.as_f64()) {
+        let xmp_val = val / EXPOSURE_SCALE_FACTOR;
+        content = set_crs_attr(&content, "Exposure2012", &format_xmp_num(xmp_val));
+    }
+
+    // Simple straight-through mappings (XMP name → adjustments JSON key)
+    let simple: &[(&str, &str)] = &[
+        ("Contrast2012", "contrast"),
+        ("Highlights2012", "highlights"),
+        ("Whites2012", "whites"),
+        ("Blacks2012", "blacks"),
+        ("Clarity2012", "clarity"),
+        ("Dehaze", "dehaze"),
+        ("Vibrance", "vibrance"),
+        ("Saturation", "saturation"),
+        ("Texture", "structure"),
+        ("LuminanceSmoothing", "lumaNoiseReduction"),
+        ("ColorNoiseReduction", "colorNoiseReduction"),
+        ("PostCropVignetteAmount", "vignetteAmount"),
+        ("GrainAmount", "grainAmount"),
+    ];
+
+    for (xmp_key, rr_key) in simple {
+        if let Some(val) = adj.get(rr_key).and_then(|v| v.as_f64()) {
+            content = set_crs_attr(&content, xmp_key, &format_xmp_num(val));
+        }
+    }
+
+    // Shadows: was scaled * 1.5 on import, reverse that for write-back
+    if let Some(val) = adj.get("shadows").and_then(|v| v.as_f64()) {
+        let xmp_val = (val / 1.5).clamp(-100.0, 100.0);
+        content = set_crs_attr(&content, "Shadows2012", &format_xmp_num(xmp_val));
+    }
+
+    // Sharpness: RapidRAW 0-100 → XMP 0-150
+    if let Some(val) = adj.get("sharpness").and_then(|v| v.as_f64()) {
+        let xmp_val = (val / 100.0 * 150.0).clamp(0.0, 150.0);
+        content = set_crs_attr(&content, "Sharpness", &format_xmp_num(xmp_val));
+    }
+
+    // Tint: RapidRAW -100..+100 → XMP -150..+150
+    if let Some(val) = adj.get("tint").and_then(|v| v.as_f64()) {
+        let xmp_val = (val / 100.0 * 150.0).clamp(-150.0, 150.0);
+        content = set_crs_attr(&content, "Tint", &format_xmp_num(xmp_val));
+    }
+
+    // Temperature: RapidRAW stores a relative offset; write back as a relative shift note.
+    // We skip kelvin conversion since as-shot temp is not in metadata.
+    // Instead write the RapidRAW value as a comment-safe no-op if zero, otherwise
+    // just skip to avoid corrupting an existing Kelvin value.
+
+    content
+}
+
+fn format_xmp_num(val: f64) -> String {
+    if val == val.trunc() {
+        format!("{:+.0}", val)
+    } else {
+        format!("{:+.2}", val)
+    }
+}
+
+fn set_crs_attr(content: &str, key: &str, value: &str) -> String {
+    let attr_pattern = format!(r#"crs:{}="[^"]*""#, regex::escape(key));
+    let new_attr = format!(r#"crs:{}="{}""#, key, value);
+    if let Ok(re) = Regex::new(&attr_pattern) {
+        if re.is_match(content) {
+            return re.replace(content, new_attr.as_str()).to_string();
+        }
+    }
+    let tag_pattern = format!(
+        r#"<crs:{}>[^<]*</crs:{}>"#,
+        regex::escape(key),
+        regex::escape(key)
+    );
+    if let Ok(re) = Regex::new(&tag_pattern) {
+        if re.is_match(content) {
+            let replacement = format!("<crs:{}>{}</crs:{}>", key, value, key);
+            return re.replace(content, replacement.as_str()).to_string();
+        }
+    }
+    // Insert as a new attribute line before </rdf:Description>
+    if let Some(last_index) = content.rfind("</rdf:Description>") {
+        let (start, end) = content.split_at(last_index);
+        return format!("{} crs:{}=\"{}\"\n  {}", start, key, value, end);
+    }
+    content.to_string()
 }
