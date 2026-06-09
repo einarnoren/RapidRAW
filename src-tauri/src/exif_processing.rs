@@ -103,19 +103,72 @@ fn extract_makernote_kelvin(file_bytes: &[u8]) -> Option<u32> {
         return cached;
     }
 
-    let scan_slice = &file_bytes[..file_bytes.len().min(FPEXIF_SCAN_LIMIT)];
-    let result = (|| {
-        let data = ExifParser::new().parse_bytes(scan_slice).ok()?;
-        let notes = data.get_maker_notes()?;
-        // Sony ColorTemperature MakerNote tag.
-        let tag = notes.get(&0xb021)?;
-        let raw = match &tag.value {
+    // Read camera Make from standard EXIF so we can select the correct MakerNote tag.
+    // Each manufacturer stores as-shot color temperature at a different tag ID.
+    let make = read_exif(file_bytes)
+        .and_then(|exif| {
+            exif.get_field(exif::Tag::Make, exif::In::PRIMARY)
+                .map(|f| f.display_value().to_string())
+        })
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+
+    // Helper: read the first numeric value from a MakerNote tag as u32.
+    let exif_val_to_u32 = |val: &ExifValue| -> Option<u32> {
+        match val {
             ExifValue::Long(x) => x.first().copied(),
             ExifValue::Short(x) => x.first().map(|v| *v as u32),
             ExifValue::SLong(x) => x.first().and_then(|v| u32::try_from(*v).ok()),
             ExifValue::SShort(x) => x.first().and_then(|v| u32::try_from(*v as i32).ok()),
             _ => None,
-        }?;
+        }
+    };
+
+    let scan_slice = &file_bytes[..file_bytes.len().min(FPEXIF_SCAN_LIMIT)];
+    let result = (|| {
+        let data = ExifParser::new().parse_bytes(scan_slice).ok()?;
+        let notes = data.get_maker_notes()?;
+
+        // Dispatch to the per-manufacturer literal color-temperature tag.
+        // Sources: ExifTool tag tables (Canon.pm, FujiFilm.pm, Minolta.pm,
+        //          Nikon.pm, Panasonic.pm, Pentax.pm, Sony.pm).
+        //
+        // Canon: ColorTempAsShot lives inside the model-specific ColorData
+        //   binary sub-directory (tag 0x4001) at model-dependent offsets —
+        //   not accessible as a simple top-level MakerNote tag. Skipped.
+        // Olympus: 0x1013/0x1014 are marked "Unknown — doesn't look like a
+        //   temperature" in ExifTool. Skipped.
+
+        let raw: u32 = if make.contains("SONY") {
+            // Sony: tag 0xb021 'ColorTemperature', int32u.
+            // Value is literal Kelvin; 0 means Auto WB (filtered by range check).
+            notes.get(&0xb021u16).and_then(|t| exif_val_to_u32(&t.value))?
+        } else if make.contains("FUJI") {
+            // Fujifilm: tag 0x1005 'ColorTemperature', int16u. (FujiFilm::Main)
+            notes.get(&0x1005u16).and_then(|t| exif_val_to_u32(&t.value))?
+        } else if make.contains("PANASONIC") {
+            // Panasonic: tag 0x0044 'ColorTempKelvin', int16u. (Panasonic::Main)
+            notes.get(&0x0044u16).and_then(|t| exif_val_to_u32(&t.value))?
+        } else if make.contains("NIKON") {
+            // Nikon: tag 0x004f 'ColorTemperatureAuto', int16u. (Nikon::Main)
+            // Present on D850 and newer / Z-series bodies; older bodies lack it
+            // and will return None, falling back to the unitless slider.
+            notes.get(&0x004fu16).and_then(|t| exif_val_to_u32(&t.value))?
+        } else if make.contains("PENTAX") || make.contains("RICOH") {
+            // Pentax/Ricoh: tag 0x0050 'ColorTemperature', int16u. (Pentax::Main)
+            // Stored as (53190 - Kelvin); 0 means Auto WB.
+            let v = notes.get(&0x0050u16).and_then(|t| exif_val_to_u32(&t.value))?;
+            if v == 0 { return None; }
+            53190u32.saturating_sub(v)
+        } else if make.contains("MINOLTA") || make.contains("KONICA") {
+            // Minolta / Konica-Minolta (and early Sony Alpha before 0xb021 era):
+            // tag 0x010b 'ColorTemperature', int32u. (Minolta::Main)
+            notes.get(&0x010bu16).and_then(|t| exif_val_to_u32(&t.value))?
+        } else {
+            // Unknown make — try Sony's well-known tag as a last resort.
+            notes.get(&0xb021u16).and_then(|t| exif_val_to_u32(&t.value))?
+        };
+
         if (1500..=20000).contains(&raw) {
             Some(raw)
         } else {
