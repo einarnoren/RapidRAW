@@ -133,13 +133,53 @@ fn extract_makernote_kelvin(file_bytes: &[u8]) -> Option<u32> {
         // Sources: ExifTool tag tables (Canon.pm, FujiFilm.pm, Minolta.pm,
         //          Nikon.pm, Panasonic.pm, Pentax.pm, Sony.pm).
         //
-        // Canon: ColorTempAsShot lives inside the model-specific ColorData
-        //   binary sub-directory (tag 0x4001) at model-dependent offsets —
-        //   not accessible as a simple top-level MakerNote tag. Skipped.
         // Olympus: 0x1013/0x1014 are marked "Unknown — doesn't look like a
         //   temperature" in ExifTool. Skipped.
 
-        let raw: u32 = if make.contains("SONY") {
+        let raw: u32 = if make.contains("CANON") {
+            // Canon: ColorTempAsShot is at a known element index within the
+            // int16s ColorData block stored at MakerNote tag 0x4001.
+            // Which index to use depends on the block size (element count),
+            // which maps to a camera generation (ColorData1–12 in ExifTool).
+            // Source: Canon.pm %Image::ExifTool::Canon::ColorData* tables.
+            //
+            //  count  → ColorData version → element index of ColorTempAsShot
+            //    582  → 1  (20D, 350D)                               → 0x1d = 29
+            //    653  → 2  (1DmkII, 1DSmkII)                        → 0x26 = 38
+            //    796  → 3  (5D, 30D, 400D)                          → 0x43 = 67
+            //   692–1346 → 4  (40D, 5DmkII, 7D era)                → absent
+            //   1273/1275 → 6  (600D, 1200D)                        → 0x43 = 67
+            //   1312–1506 → 7  (1DX, 5DmkIII, 6D, 70D, 7DmkII)    → 0x43 = 67
+            //   1353/1560/1592/1602 → 8  (5DS, 80D, 1300D)         → 0x43 = 67
+            //   1816/1820/1824 → 9  (M50, EOS R, EOS RP)           → 0x4b = 75
+            //   2024/3656 → 10 (1DXmkIII, R5, R6)                  → 0x59 = 89
+            //   3778/3973/4528 → 11/12 (R3, R5mkII, R1)            → 0x6d = 109
+            let color_data = notes.get(&0x4001u16)?;
+            // fpexif returns the ColorData block as a Short (uint16) array.
+            let shorts = match &color_data.value {
+                ExifValue::Short(v) => v,
+                _ => return None,
+            };
+            let count = shorts.len();
+            // Map count → element index of ColorTempAsShot (None = not in this version).
+            let elem: usize = match count {
+                582                                               => 0x1d,
+                653                                               => 0x26,
+                796                                               => 0x43,
+                1273 | 1275                                       => 0x43,
+                1312 | 1313 | 1316 | 1506                        => 0x43,
+                1353 | 1560 | 1592 | 1602                        => 0x43,
+                1816 | 1820 | 1824                               => 0x4b,
+                2024 | 3656                                       => 0x59,
+                3778 | 3973 | 4528                               => 0x6d,
+                _ => return None, // ColorData4/5 or unknown — no ColorTempAsShot
+            };
+            // Values are int16s but stored as uint16 by fpexif; reinterpret as i16.
+            let val = *shorts.get(elem)? as i16;
+            // Negative or zero means not set / Auto WB on some bodies.
+            if val <= 0 { return None; }
+            val as u32
+        } else if make.contains("SONY") {
             // Sony: tag 0xb021 'ColorTemperature', int32u.
             // Value is literal Kelvin; 0 means Auto WB (filtered by range check).
             notes.get(&0xb021u16).and_then(|t| exif_val_to_u32(&t.value))?
