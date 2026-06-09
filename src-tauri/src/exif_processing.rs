@@ -147,7 +147,14 @@ fn extract_makernote_kelvin(file_bytes: &[u8]) -> Option<u32> {
             //    582  → 1  (20D, 350D)                               → 0x1d = 29
             //    653  → 2  (1DmkII, 1DSmkII)                        → 0x26 = 38
             //    796  → 3  (5D, 30D, 400D)                          → 0x43 = 67
-            //   692–1346 → 4  (40D, 5DmkII, 7D era)                → absent
+            //  674–1346 → 4  (40D, 1DmkIII, 5DmkII, 7D era)        → 0x43 = 67
+            //             ColorData4 nests WB inside a sub-block at
+            //             elem 0x3f (ColorCoefs), sub-elem 0x04;
+            //             absolute: 0x3f + 0x04 = 0x43. Same offset.
+            //   5120  → 5  (G10, G7X — version-dependent)
+            //             ColorDataVersion at elem 0 (int16s):
+            //               -3 → ColorCoefs  at 0x47, sub-elem 0x04 → 0x4b = 75
+            //               -4 → ColorCoefs2 at 0x47, sub-elem 0x07 → 0x4e = 78
             //   1273/1275 → 6  (600D, 1200D)                        → 0x43 = 67
             //   1312–1506 → 7  (1DX, 5DmkIII, 6D, 70D, 7DmkII)    → 0x43 = 67
             //   1353/1560/1592/1602 → 8  (5DS, 80D, 1300D)         → 0x43 = 67
@@ -165,14 +172,27 @@ fn extract_makernote_kelvin(file_bytes: &[u8]) -> Option<u32> {
             let elem: usize = match count {
                 582                                               => 0x1d,
                 653                                               => 0x26,
-                796                                               => 0x43,
-                1273 | 1275                                       => 0x43,
-                1312 | 1313 | 1316 | 1506                        => 0x43,
-                1353 | 1560 | 1592 | 1602                        => 0x43,
+                // ColorData3, ColorData4 (sub-block math lands at same index),
+                // ColorData6, ColorData7, ColorData8 all share 0x43.
+                796
+                | 674 | 692 | 702 | 1227 | 1250 | 1251
+                | 1337 | 1338 | 1346
+                | 1273 | 1275
+                | 1312 | 1313 | 1316 | 1506
+                | 1353 | 1560 | 1592 | 1602                      => 0x43,
+                // ColorData5: G10 / G7X — version byte at elem 0 selects layout.
+                5120 => {
+                    let version = *shorts.first()? as i16;
+                    match version {
+                        -3 => 0x4b, // ColorCoefs  sub-elem 0x04 at base 0x47
+                        -4 => 0x4e, // ColorCoefs2 sub-elem 0x07 at base 0x47
+                        _  => return None,
+                    }
+                }
                 1816 | 1820 | 1824                               => 0x4b,
                 2024 | 3656                                       => 0x59,
                 3778 | 3973 | 4528                               => 0x6d,
-                _ => return None, // ColorData4/5 or unknown — no ColorTempAsShot
+                _ => return None,
             };
             // Values are int16s but stored as uint16 by fpexif; reinterpret as i16.
             let val = *shorts.get(elem)? as i16;
