@@ -16,6 +16,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::process::Command;
@@ -142,16 +143,15 @@ fn existing_import_files(destination: &Path) -> HashMap<(String, u64), Vec<PathB
     files
 }
 
-fn is_same_photo(existing: &Path, size: u64, captured: Option<DateTime<Utc>>) -> bool {
-    fs::metadata(existing).is_ok_and(|metadata| metadata.len() == size)
-        && match (
-            captured,
-            exif_processing::try_get_exif_creation_date(existing),
-        ) {
-            (Some(source), Some(existing)) => source.timestamp() == existing.timestamp(),
-            (None, None) => true,
-            _ => false,
-        }
+fn is_same_photo(existing: &Path, captured: Option<DateTime<Utc>>) -> bool {
+    match (
+        captured,
+        exif_processing::try_get_exif_creation_date(existing),
+    ) {
+        (Some(source), Some(existing)) => source.timestamp() == existing.timestamp(),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn file_hash(path: &Path) -> Option<blake3::Hash> {
@@ -160,19 +160,19 @@ fn file_hash(path: &Path) -> Option<blake3::Hash> {
     Some(hasher.finalize())
 }
 
-fn import_slot(folder: &Path, stem: &str, extension: &str, source: &Path) -> Option<PathBuf> {
+fn import_slot(folder: &Path, stem: &str, extension: &str, source: &Path) -> (PathBuf, bool) {
     let source_size = fs::metadata(source).map(|m| m.len()).ok();
     let mut source_hash = None;
     let mut candidate = folder.join(format!("{}.{}", stem, extension));
     let mut counter = 0;
     loop {
         if !candidate.exists() {
-            return Some(candidate);
+            return (candidate, false);
         }
         if fs::metadata(&candidate).map(|m| m.len()).ok() == source_size {
             let source_hash = *source_hash.get_or_insert_with(|| file_hash(source));
             if source_hash.is_some() && file_hash(&candidate) == source_hash {
-                return None;
+                return (candidate, true);
             }
         }
         counter += 1;
@@ -223,11 +223,7 @@ pub async fn scan_import_source(
                     exif_date.unwrap_or_else(|| exif_processing::get_creation_date_from_path(path));
                 let imported = existing
                     .get(&(name.to_lowercase(), size))
-                    .is_some_and(|paths| {
-                        paths
-                            .iter()
-                            .any(|path| is_same_photo(path, size, exif_date))
-                    });
+                    .is_some_and(|paths| paths.iter().any(|path| is_same_photo(path, exif_date)));
                 Some(ImportCandidate {
                     path: path.to_string_lossy().into_owned(),
                     name,
@@ -1359,6 +1355,12 @@ pub async fn import_files(
     settings: ImportSettings,
     app_handle: AppHandle,
 ) -> Result<(), String> {
+    if let Some(backup_folder) = settings.backup_folder.as_deref().map(str::trim)
+        && !backup_folder.is_empty()
+        && Path::new(backup_folder).starts_with(&destination_folder)
+    {
+        return Err("The backup folder can't be inside the import location".to_string());
+    }
     if IMPORT_RUNNING.swap(true, Ordering::AcqRel) {
         return Err("An import is already running".to_string());
     }
@@ -1388,7 +1390,7 @@ pub async fn import_files(
                 serde_json::json!({ "current": i, "total": total_files, "path": source_path_str }),
             );
 
-            let import_result: Result<bool, String> = (|| {
+            let import_result: Result<bool, String> = panic::catch_unwind(AssertUnwindSafe(|| {
                 #[cfg(target_os = "android")]
                 if is_android_content_uri(source_path_str) {
                     let resolved_name = resolve_android_content_uri_name(source_path_str)?;
@@ -1456,13 +1458,11 @@ pub async fn import_files(
                     .extension()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
-                let Some(dest_file_path) =
-                    import_slot(&final_dest_folder, &new_stem, extension, &source_path)
-                else {
-                    return Ok(false);
-                };
-
-                copy_verified(&source_path, &dest_file_path)?;
+                let (dest_file_path, already_imported) =
+                    import_slot(&final_dest_folder, &new_stem, extension, &source_path);
+                if !already_imported {
+                    copy_verified(&source_path, &dest_file_path)?;
+                }
 
                 if let Some(backup_folder) = &backup_folder {
                     let relative = final_dest_folder
@@ -1475,11 +1475,15 @@ pub async fn import_files(
                         .file_stem()
                         .and_then(|s| s.to_str())
                         .unwrap_or(&new_stem);
-                    if let Some(backup_path) =
-                        import_slot(&backup_dir, backup_stem, extension, &dest_file_path)
-                    {
+                    let (backup_path, backed_up) =
+                        import_slot(&backup_dir, backup_stem, extension, &dest_file_path);
+                    if !backed_up {
                         copy_verified(&dest_file_path, &backup_path)?;
                     }
+                }
+
+                if already_imported {
+                    return Ok(false);
                 }
 
                 if source_sidecar.exists()
@@ -1566,7 +1570,8 @@ pub async fn import_files(
                 }
 
                 Ok(true)
-            })();
+            }))
+            .unwrap_or_else(|_| Err("Import crashed on this file".to_string()));
 
             match import_result {
                 Ok(true) => imported += 1,

@@ -450,12 +450,14 @@ export function useFileOperations(
 
   const startImportFiles = useCallback(async (sourcePaths: string[], destinationFolder: string, settings: any) => {
     if (sourcePaths.length === 0 || !destinationFolder) return;
+    if (useProcessStore.getState().importState.status === Status.Importing) return;
 
     useProcessStore.getState().setImportState({ destination: destinationFolder });
     try {
       await invoke(Invokes.ImportFiles, { destinationFolder, settings, sourcePaths });
     } catch (err) {
       console.error('Failed to start import:', err);
+      toast.error(`Failed to start import: ${err}`);
       useProcessStore
         .getState()
         .setImportState({ status: Status.Error, errorMessage: `Failed to start import: ${err}` });

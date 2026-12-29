@@ -191,6 +191,7 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
   const [previews, setPreviews] = useState<Record<string, string>>({});
   const [examplePath, setExamplePath] = useState('');
   const anchorRef = useRef<number | null>(null);
+  const scannedRef = useRef<{ key: string; imported: Map<string, boolean> }>({ key: '', imported: new Map() });
   const drivesRef = useRef<string[]>([]);
   const requestedRef = useRef<Set<string>>(new Set());
   const queueRef = useRef<string[]>([]);
@@ -241,9 +242,27 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
     })
       .then((found) => {
         if (cancelled) return;
+        const key = paths.join('\n');
+        const previous = scannedRef.current;
+        scannedRef.current = { key, imported: new Map(found.map((candidate) => [candidate.path, candidate.imported])) };
         setCandidates(found);
-        setChecked(new Set(found.filter((candidate) => !candidate.imported).map((candidate) => candidate.path)));
-        anchorRef.current = null;
+        if (previous.key === key) {
+          setChecked(
+            (current) =>
+              new Set(
+                found
+                  .filter((candidate) =>
+                    previous.imported.get(candidate.path) === candidate.imported
+                      ? current.has(candidate.path)
+                      : !candidate.imported,
+                  )
+                  .map((candidate) => candidate.path),
+              ),
+          );
+        } else {
+          setChecked(new Set(found.filter((candidate) => !candidate.imported).map((candidate) => candidate.path)));
+          anchorRef.current = null;
+        }
       })
       .catch((err) => {
         if (!cancelled) {

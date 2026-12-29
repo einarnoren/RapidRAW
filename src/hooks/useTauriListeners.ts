@@ -143,6 +143,7 @@ export const formatImportSummary = ({ imported, skipped, failed, ejected, cancel
 };
 
 const announceImport = (summary: ImportSummary) => {
+  if (useUIStore.getState().isImportModalOpen) return;
   const message = formatImportSummary(summary);
   if (summary.failed > 0 || summary.cancelled) toast.warning(message);
   else toast.success(message);
