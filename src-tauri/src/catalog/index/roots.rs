@@ -176,6 +176,10 @@ const NETWORK_FILE_SYSTEMS: &[&str] = &[
     "autofs",
 ];
 
+pub fn is_network_file_system(file_system: &std::ffi::OsStr) -> bool {
+    NETWORK_FILE_SYSTEMS.contains(&file_system.to_string_lossy().to_lowercase().as_str())
+}
+
 fn is_unc(path: &Path) -> bool {
     matches!(
         path.components().next(),

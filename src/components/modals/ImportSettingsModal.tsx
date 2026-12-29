@@ -40,7 +40,7 @@ interface ImportCandidate {
 interface ImportSettingsModalProps {
   isOpen: boolean;
   onClose(): void;
-  onStart(sourcePaths: string[], destinationFolder: string, settings: object): void;
+  onStart(sourcePaths: string[], destinationFolder: string, settings: object): Promise<void>;
 }
 
 const DEFAULT_SETTINGS: ImportSettings = {
@@ -182,7 +182,9 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
   const [isScanning, setIsScanning] = useState(false);
   const [scanRound, setScanRound] = useState(0);
   const [summary, setSummary] = useState<ImportSummary | null>(null);
-  const isImporting = useProcessStore((s) => s.importState.status === Status.Importing);
+  const isRunning = useProcessStore((s) => s.importState.status === Status.Importing);
+  const [isStarting, setIsStarting] = useState(false);
+  const isImporting = isRunning || isStarting;
   const importProgress = useProcessStore((s) => s.importState.progress);
   const importPath = useProcessStore((s) => s.importState.path);
   const [checked, setChecked] = useState<Set<string>>(new Set());
@@ -230,6 +232,7 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
     }
     let cancelled = false;
     setIsScanning(true);
+    queueRef.current.forEach((path) => requestedRef.current.delete(path));
     queueRef.current = [];
     const paths = source === FILES_SOURCE ? pickedFiles : [source];
     invoke<ImportCandidate[]>(Invokes.ScanImportSource, {
@@ -397,12 +400,13 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
   const handleStart = () => {
     const { appSettings, handleSettingsChange } = useSettingsStore.getState();
     if (appSettings) void handleSettingsChange({ ...appSettings, importSettings: settings });
-    onStart(
+    setIsStarting(true);
+    setSummary(null);
+    void onStart(
       selected.map((candidate) => candidate.path),
       settings.destination,
       importRequest(settings, settings.ejectWhenDone && isDriveSource ? source : null),
-    );
-    setSummary(null);
+    ).finally(() => setIsStarting(false));
   };
 
   const emptyMessage = isScanning
@@ -707,7 +711,7 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
             </button>
             <button
               className="px-4 py-2 rounded-md bg-accent shadow-shiny text-button-text font-semibold hover:bg-accent-hover transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
-              disabled={selected.length === 0 || !settings.destination}
+              disabled={isScanning || selected.length === 0 || !settings.destination}
               onClick={handleStart}
             >
               {t('modals.importSettings.startImport')}
