@@ -553,6 +553,7 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
               {t('modals.importSettings.folderOrganization')}
             </Text>
             <Switch
+              className="gap-3"
               label={t('modals.importSettings.organizeByDate')}
               checked={settings.organizeByDate}
               onChange={(value: boolean) => update('organizeByDate', value)}
@@ -649,6 +650,7 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
               {t('modals.importSettings.sourceFiles')}
             </Text>
             <Switch
+              className="gap-3"
               checked={settings.deleteAfterImport}
               label={t('modals.importSettings.deleteAfterImport')}
               onChange={(value: boolean) => update('deleteAfterImport', value)}
@@ -660,7 +662,7 @@ function ImportDownloader({ onClose, onStart }: Omit<ImportSettingsModalProps, '
             )}
             {isDriveSource && (
               <Switch
-                className="mt-3"
+                className="mt-3 gap-3"
                 checked={settings.ejectWhenDone}
                 label={t('modals.importSettings.ejectWhenDone')}
                 onChange={(value: boolean) => update('ejectWhenDone', value)}
