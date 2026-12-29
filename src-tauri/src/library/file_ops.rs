@@ -1,23 +1,31 @@
-use crate::decode::formats::{is_supported_image_file, is_video_file, is_video_project_file};
+use crate::decode::formats::{
+    is_raw_file, is_supported_image_file, is_supported_media_file, is_video_file,
+    is_video_project_file,
+};
 use crate::library::albums::{add_paths, sync_album_path_changes};
 use crate::library::sidecars::{parse_sidecar_name, parse_virtual_path};
 use crate::metadata::exif_processing;
 #[cfg(target_os = "android")]
 use crate::platform::android::*;
 use anyhow::Result;
+use base64::{Engine as _, engine::general_purpose};
 use chrono::{DateTime, Utc};
+use image::{DynamicImage, ImageDecoder};
 use memmap2::{Mmap, MmapOptions};
+use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 use std::process::Command;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{fmt, fs, thread};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tempfile::NamedTempFile;
+use walkdir::WalkDir;
 
 #[tauri::command]
 pub async fn save_temp_file(bytes: Vec<u8>) -> Result<String, String> {
@@ -55,6 +63,288 @@ pub struct ImportSettings {
     pub organize_by_date: bool,
     pub date_folder_format: String,
     pub delete_after_import: bool,
+    #[serde(default)]
+    pub backup_folder: Option<String>,
+    #[serde(default)]
+    pub creator: String,
+    #[serde(default)]
+    pub copyright: String,
+    #[serde(default)]
+    pub eject_source: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSource {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportCandidate {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub captured_at: i64,
+    pub is_raw: bool,
+    pub is_video: bool,
+    pub imported: bool,
+}
+
+const IMPORT_PREVIEW_SIZE: u32 = 400;
+static IMPORT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn cancel_import() {
+    IMPORT_CANCELLED.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+pub async fn list_import_sources() -> Vec<ImportSource> {
+    tauri::async_runtime::spawn_blocking(|| {
+        sysinfo::Disks::new_with_refreshed_list()
+            .map(|disks| {
+                disks
+                    .iter()
+                    .filter(|disk| disk.is_removable() || disk.mount_point().join("DCIM").is_dir())
+                    .map(|disk| ImportSource {
+                        path: disk.mount_point().to_string_lossy().into_owned(),
+                        name: disk.name().to_string_lossy().into_owned(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+fn import_history_path(app_handle: &AppHandle) -> Option<PathBuf> {
+    Some(
+        app_handle
+            .path()
+            .app_data_dir()
+            .ok()?
+            .join("import_history.txt"),
+    )
+}
+
+fn import_key(name: &str, size: u64, captured: &DateTime<Utc>) -> String {
+    format!("{}|{}|{}", name.to_lowercase(), size, captured.timestamp())
+}
+
+fn record_import(app_handle: &AppHandle, key: &str) {
+    let Some(path) = import_history_path(app_handle) else {
+        return;
+    };
+    let written = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| writeln!(file, "{}", key));
+    if let Err(e) = written {
+        log::warn!("Failed to record import in {}: {}", path.display(), e);
+    }
+}
+
+fn existing_import_files(destination: &Path) -> HashSet<(String, u64)> {
+    WalkDir::new(destination)
+        .max_depth(4)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| {
+            let size = entry.metadata().ok()?.len();
+            Some((entry.file_name().to_string_lossy().to_lowercase(), size))
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn scan_import_source(
+    paths: Vec<String>,
+    destination: Option<String>,
+    app_handle: AppHandle,
+) -> Result<Vec<ImportCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let videos_supported = crate::video::libav::get().is_some();
+        let mut files = Vec::new();
+        for path in paths.iter().map(Path::new) {
+            if path.is_file() {
+                files.push(path.to_path_buf());
+                continue;
+            }
+            let dcim = path.join("DCIM");
+            let root = if dcim.is_dir() {
+                dcim
+            } else {
+                path.to_path_buf()
+            };
+            files.extend(
+                WalkDir::new(root)
+                    .into_iter()
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_type().is_file())
+                    .map(|entry| entry.into_path()),
+            );
+        }
+        files.retain(|path| is_supported_media_file(path, || videos_supported));
+
+        let history: HashSet<String> = import_history_path(&app_handle)
+            .and_then(|path| fs::read_to_string(path).ok())
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let existing = destination
+            .map(|destination| existing_import_files(Path::new(&destination)))
+            .unwrap_or_default();
+
+        let mut candidates: Vec<ImportCandidate> = files
+            .par_iter()
+            .filter_map(|path| {
+                let size = fs::metadata(path).ok()?.len();
+                let name = path.file_name()?.to_string_lossy().into_owned();
+                let captured = exif_processing::get_creation_date_from_path(path);
+                let imported = history.contains(&import_key(&name, size, &captured))
+                    || existing.contains(&(name.to_lowercase(), size));
+                Some(ImportCandidate {
+                    path: path.to_string_lossy().into_owned(),
+                    name,
+                    size,
+                    captured_at: captured.timestamp_millis(),
+                    is_raw: is_raw_file(path),
+                    is_video: is_video_file(path),
+                    imported,
+                })
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.captured_at
+                .cmp(&b.captured_at)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(candidates)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn import_preview(path: &Path) -> Option<String> {
+    let image = if is_video_file(path) {
+        crate::video::poster_frame(path, None).ok()?
+    } else {
+        let bytes = read_file_mapped(path).ok()?;
+        if is_raw_file(path) {
+            crate::decode::raw_processing::extract_embedded_preview(&bytes, 256)?
+        } else {
+            let mut decoder = image::ImageReader::new(Cursor::new(&bytes[..]))
+                .with_guessed_format()
+                .ok()?
+                .into_decoder()
+                .ok()?;
+            let orientation = decoder.orientation().ok()?;
+            let mut image = DynamicImage::from_decoder(decoder).ok()?;
+            image.apply_orientation(orientation);
+            image
+        }
+    };
+    let rgb = image
+        .thumbnail(IMPORT_PREVIEW_SIZE, IMPORT_PREVIEW_SIZE)
+        .to_rgb8();
+    let (width, height) = rgb.dimensions();
+    let jpeg = mozjpeg_rs::Encoder::new(mozjpeg_rs::Preset::BaselineFastest)
+        .quality(80)
+        .encode_rgb(&rgb.into_vec(), width, height)
+        .ok()?;
+    Some(format!(
+        "data:image/jpeg;base64,{}",
+        general_purpose::STANDARD.encode(&jpeg)
+    ))
+}
+
+#[tauri::command]
+pub async fn get_import_preview(path: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || import_preview(Path::new(&path)))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn copy_verified(source: &Path, dest: &Path) -> Result<(), String> {
+    let mut writer = fs::File::create_new(dest).map_err(|e| e.to_string())?;
+    let copied = (|| -> std::io::Result<bool> {
+        let mut reader = fs::File::open(source)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            writer.write_all(&buffer[..read])?;
+        }
+        sync_file(&writer)?;
+        let mut check = blake3::Hasher::new();
+        check.update_reader(fs::File::open(dest)?)?;
+        Ok(check.finalize() == hasher.finalize())
+    })();
+    drop(writer);
+    match copied {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let _ = fs::remove_file(dest);
+            Err(format!(
+                "Copy of {} did not match the original",
+                source.display()
+            ))
+        }
+        Err(e) => {
+            let _ = fs::remove_file(dest);
+            Err(e.to_string())
+        }
+    }
+}
+
+fn free_import_path(folder: &Path, stem: &str, extension: &str) -> PathBuf {
+    let mut counter = 1;
+    loop {
+        let candidate = folder.join(format!("{}_{}.{}", stem, counter, extension));
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn eject_volume(path: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let status = {
+        use std::os::windows::process::CommandExt;
+        let script = format!(
+            "(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{}').InvokeVerb('Eject')",
+            path.replace('\'', "''")
+        );
+        Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .status()
+    };
+    #[cfg(target_os = "macos")]
+    let status = Command::new("diskutil").args(["eject", path]).status();
+    #[cfg(target_os = "linux")]
+    let status = Command::new("gio").args(["mount", "-e", path]).status();
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("Eject exited with {}", status)),
+        Err(e) => Err(e.to_string()),
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1002,6 +1292,65 @@ pub fn delete_files_with_associated(
     remove_files_of(&app_handle, files_by_path, permanently)
 }
 
+fn import_target(
+    settings: &ImportSettings,
+    destination_folder: &str,
+    source_path: &Path,
+    file_date: &DateTime<Utc>,
+    sequence: usize,
+    total: usize,
+) -> (PathBuf, String) {
+    let mut folder = PathBuf::from(destination_folder);
+    if settings.organize_by_date {
+        let date_format_str = settings
+            .date_folder_format
+            .replace("YYYY", "%Y")
+            .replace("MM", "%m")
+            .replace("DD", "%d");
+        let subfolder = file_date
+            .with_timezone(&chrono::Local)
+            .format(&date_format_str)
+            .to_string();
+        folder.push(subfolder);
+    }
+    let stem = generate_filename_from_template(
+        &settings.filename_template,
+        source_path,
+        sequence,
+        total,
+        file_date,
+    );
+    (folder, stem)
+}
+
+#[tauri::command]
+pub fn preview_import_path(
+    source_path: String,
+    captured_at: i64,
+    destination_folder: String,
+    settings: ImportSettings,
+    total: usize,
+) -> String {
+    let source_path = Path::new(&source_path);
+    let file_date = DateTime::from_timestamp_millis(captured_at).unwrap_or_default();
+    let (folder, stem) = import_target(
+        &settings,
+        &destination_folder,
+        source_path,
+        &file_date,
+        1,
+        total,
+    );
+    let extension = source_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    folder
+        .join(format!("{}.{}", stem, extension))
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[tauri::command]
 pub async fn import_files(
     source_paths: Vec<String>,
@@ -1010,16 +1359,32 @@ pub async fn import_files(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     let total_files = source_paths.len();
+    IMPORT_CANCELLED.store(false, Ordering::Relaxed);
     let _ = app_handle.emit("import-start", serde_json::json!({ "total": total_files }));
 
     tauri::async_runtime::spawn_blocking(move || {
+        let backup_folder = settings
+            .backup_folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|folder| !folder.is_empty())
+            .map(PathBuf::from);
+        let creator = settings.creator.trim();
+        let copyright = settings.copyright.trim();
+        let (mut imported, mut skipped, mut failed) = (0usize, 0usize, 0usize);
+        let mut cancelled = false;
+
         for (i, source_path_str) in source_paths.iter().enumerate() {
+            if IMPORT_CANCELLED.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
             let _ = app_handle.emit(
                 "import-progress",
                 serde_json::json!({ "current": i, "total": total_files, "path": source_path_str }),
             );
 
-            let import_result: Result<(), String> = (|| {
+            let import_result: Result<bool, String> = (|| {
                 #[cfg(target_os = "android")]
                 if is_android_content_uri(source_path_str) {
                     let resolved_name = resolve_android_content_uri_name(source_path_str)?;
@@ -1030,30 +1395,16 @@ pub async fn import_files(
                         &source_bytes,
                     );
 
-                    let mut final_dest_folder = PathBuf::from(&destination_folder);
-                    if settings.organize_by_date {
-                        let date_format_str = settings
-                            .date_folder_format
-                            .replace("YYYY", "%Y")
-                            .replace("MM", "%m")
-                            .replace("DD", "%d");
-                        let subfolder = file_date
-                            .with_timezone(&chrono::Local)
-                            .format(&date_format_str)
-                            .to_string();
-                        final_dest_folder.push(subfolder);
-                    }
-
-                    fs::create_dir_all(&final_dest_folder)
-                        .map_err(|e| format!("Failed to create destination folder: {}", e))?;
-
-                    let new_stem = generate_filename_from_template(
-                        &settings.filename_template,
+                    let (final_dest_folder, new_stem) = import_target(
+                        &settings,
+                        &destination_folder,
                         source_name_path,
+                        &file_date,
                         i + 1,
                         total_files,
-                        &file_date,
                     );
+                    fs::create_dir_all(&final_dest_folder)
+                        .map_err(|e| format!("Failed to create destination folder: {}", e))?;
                     let extension = source_name_path
                         .extension()
                         .and_then(|s| s.to_str())
@@ -1077,7 +1428,7 @@ pub async fn import_files(
                         );
                     }
 
-                    return Ok(());
+                    return Ok(true);
                 }
 
                 let (source_path, source_sidecar) = parse_virtual_path(source_path_str);
@@ -1087,45 +1438,63 @@ pub async fn import_files(
 
                 let file_date = exif_processing::get_creation_date_from_path(&source_path);
 
-                let mut final_dest_folder = PathBuf::from(&destination_folder);
-                if settings.organize_by_date {
-                    let date_format_str = settings
-                        .date_folder_format
-                        .replace("YYYY", "%Y")
-                        .replace("MM", "%m")
-                        .replace("DD", "%d");
-                    let subfolder = file_date
-                        .with_timezone(&chrono::Local)
-                        .format(&date_format_str)
-                        .to_string();
-                    final_dest_folder.push(subfolder);
-                }
-
-                fs::create_dir_all(&final_dest_folder)
-                    .map_err(|e| format!("Failed to create destination folder: {}", e))?;
-
-                let new_stem = generate_filename_from_template(
-                    &settings.filename_template,
+                let (final_dest_folder, new_stem) = import_target(
+                    &settings,
+                    &destination_folder,
                     &source_path,
+                    &file_date,
                     i + 1,
                     total_files,
-                    &file_date,
                 );
+                fs::create_dir_all(&final_dest_folder)
+                    .map_err(|e| format!("Failed to create destination folder: {}", e))?;
                 let extension = source_path
                     .extension()
                     .and_then(|s| s.to_str())
                     .unwrap_or("");
                 let new_filename = format!("{}.{}", new_stem, extension);
-                let dest_file_path = final_dest_folder.join(new_filename);
+                let mut dest_file_path = final_dest_folder.join(new_filename);
 
-                if dest_file_path.exists() {
-                    return Err(format!(
-                        "File already exists at destination: {}",
-                        dest_file_path.display()
-                    ));
+                let source_size = fs::metadata(&source_path).map_err(|e| e.to_string())?.len();
+                let source_name = source_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let history_key = import_key(&source_name, source_size, &file_date);
+
+                if let Ok(existing) = fs::metadata(&dest_file_path) {
+                    if existing.len() == source_size {
+                        record_import(&app_handle, &history_key);
+                        return Ok(false);
+                    }
+                    dest_file_path = free_import_path(&final_dest_folder, &new_stem, extension);
                 }
 
-                fs::copy(&source_path, &dest_file_path).map_err(|e| e.to_string())?;
+                copy_verified(&source_path, &dest_file_path)?;
+
+                if let Some(backup_folder) = &backup_folder {
+                    let relative = dest_file_path
+                        .strip_prefix(&destination_folder)
+                        .unwrap_or(&dest_file_path);
+                    let backup_path = backup_folder.join(relative);
+                    if let Some(parent) = backup_path.parent() {
+                        fs::create_dir_all(parent)
+                            .map_err(|e| format!("Failed to create backup folder: {}", e))?;
+                    }
+                    if fs::metadata(&backup_path).map(|m| m.len()).ok() != Some(source_size) {
+                        let backup_path = if backup_path.exists() {
+                            free_import_path(
+                                backup_path.parent().unwrap_or(backup_folder),
+                                &new_stem,
+                                extension,
+                            )
+                        } else {
+                            backup_path
+                        };
+                        copy_verified(&dest_file_path, &backup_path)?;
+                    }
+                }
+
                 if source_sidecar.exists()
                     && let Some(dest_str) = dest_file_path.to_str()
                 {
@@ -1143,6 +1512,31 @@ pub async fn import_files(
                     let dest_rrexif = dest_file_path.with_file_name(dest_rrexif_name);
                     let _ = fs::copy(&source_rrexif, &dest_rrexif);
                 }
+
+                if !creator.is_empty() || !copyright.is_empty() {
+                    let sidecar_path =
+                        crate::metadata::sidecar::get_primary_sidecar_path(&dest_file_path);
+                    if let Err(e) = crate::metadata::sidecar::update_sidecar(
+                        &sidecar_path,
+                        &dest_file_path,
+                        |metadata| {
+                            if !creator.is_empty() {
+                                metadata.meta.creator = creator.to_owned();
+                            }
+                            if !copyright.is_empty() {
+                                metadata.meta.copyright = copyright.to_owned();
+                            }
+                        },
+                    ) {
+                        log::warn!(
+                            "Failed to write import metadata for {}: {}",
+                            dest_file_path.display(),
+                            e
+                        );
+                    }
+                }
+
+                record_import(&app_handle, &history_key);
 
                 if settings.delete_after_import {
                     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1186,21 +1580,45 @@ pub async fn import_files(
                     }
                 }
 
-                Ok(())
+                Ok(true)
             })();
 
-            if let Err(e) = import_result {
-                eprintln!("Failed to import {}: {}", source_path_str, e);
-                let _ = app_handle.emit("import-error", e);
-                continue;
+            match import_result {
+                Ok(true) => imported += 1,
+                Ok(false) => skipped += 1,
+                Err(e) => {
+                    failed += 1;
+                    log::error!("Failed to import {}: {}", source_path_str, e);
+                    let _ = app_handle.emit("import-error", e);
+                }
             }
         }
+
+        let ejected = match settings.eject_source.as_deref() {
+            Some(source) if failed == 0 && !cancelled => match eject_volume(source) {
+                Ok(()) => true,
+                Err(e) => {
+                    log::warn!("Failed to eject {}: {}", source, e);
+                    false
+                }
+            },
+            _ => false,
+        };
 
         let _ = app_handle.emit(
             "import-progress",
             serde_json::json!({ "current": total_files, "total": total_files, "path": "" }),
         );
-        let _ = app_handle.emit("import-complete", ());
+        let _ = app_handle.emit(
+            "import-complete",
+            serde_json::json!({
+                "imported": imported,
+                "skipped": skipped,
+                "failed": failed,
+                "ejected": ejected,
+                "cancelled": cancelled,
+            }),
+        );
     });
 
     Ok(())

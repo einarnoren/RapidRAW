@@ -19,6 +19,7 @@ import {
 import { useProcessStore } from '../store/useProcessStore';
 import { applyCrop, cancelCrop, useEditorActions } from './useEditorActions';
 import { useLibraryActions } from './useLibraryActions';
+import { openImport } from './useFileOperations';
 import { getDevicePixelRatio } from '../utils/displayScale';
 import {
   blocksPhotoAction,
@@ -504,6 +505,13 @@ export const useKeyboardShortcuts = ({
         execute: (e: any, s: any) => {
           e.preventDefault();
           s.ui.setUI({ isSettingsOpen: true });
+        },
+      },
+      import_photos: {
+        shouldFire: () => useSettingsStore.getState().osPlatform !== 'android',
+        execute: (e: KeyboardEvent) => {
+          e.preventDefault();
+          openImport(null);
         },
       },
       focus_search: {

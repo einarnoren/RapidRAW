@@ -875,6 +875,8 @@ pub struct AppSettings {
     pub video_export_presets: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_media_pool: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_settings: Option<Value>,
     #[serde(default)]
     pub immich: crate::integrations::immich::ImmichSettings,
     #[serde(default)]
@@ -1113,6 +1115,7 @@ impl Default for AppSettings {
             video_export: None,
             video_export_presets: None,
             video_media_pool: None,
+            import_settings: None,
             immich: crate::integrations::immich::ImmichSettings::default(),
             develop_defaults: Default::default(),
             slider_reset_target: None,

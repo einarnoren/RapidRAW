@@ -202,9 +202,22 @@ export interface AppSettings {
   videoExport?: Partial<SavedVideoExport>;
   videoExportPresets?: Array<CustomVideoExportPreset>;
   videoMediaPool?: Partial<MediaPoolView>;
+  importSettings?: Partial<ImportSettings>;
   immich?: ImmichSettings;
   keywordSets?: KeywordSet[];
   activeKeywordSet?: number;
+}
+
+export interface ImportSettings {
+  destination: string;
+  filenameTemplate: string;
+  organizeByDate: boolean;
+  dateFolderFormat: string;
+  deleteAfterImport: boolean;
+  backupFolder: string;
+  creator: string;
+  copyright: string;
+  ejectWhenDone: boolean;
 }
 
 export enum LibraryViewMode {

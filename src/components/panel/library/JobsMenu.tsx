@@ -182,7 +182,7 @@ const copyError = (error: string, t: TFunction) => ({
   run: () => navigator.clipboard.writeText(error).then(() => toast.success(t('library.jobs.errorCopied'))),
 });
 
-function ProgressBar({ fraction }: { fraction: number }) {
+export function ProgressBar({ fraction }: { fraction: number }) {
   return (
     <div className="flex-1 h-1 rounded-full bg-bg-primary overflow-hidden">
       <div

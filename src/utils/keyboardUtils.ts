@@ -328,6 +328,12 @@ export const KEYBIND_DEFINITIONS: KeybindDefinition[] = [
     section: 'library',
   },
   {
+    action: 'import_photos',
+    description: 'settings.keybinds.actions.import_photos',
+    defaultCombo: ['ctrl', 'shift', 'KeyI'],
+    section: 'library',
+  },
+  {
     action: 'focus_search',
     description: 'settings.keybinds.actions.focus_search',
     defaultCombo: ['ctrl', 'KeyF'],

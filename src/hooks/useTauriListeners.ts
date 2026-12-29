@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { toast } from 'react-toastify';
+import i18n from 'i18next';
 import { Status } from '../types/export';
 import { Invokes } from '../types/invokes';
 import { ImageFlag } from '../types/library';
@@ -123,6 +124,29 @@ interface TauriListenerProps {
   refreshImageList: () => void;
   prevAdjustmentsRef: React.RefObject<{ path: string; adjustments: Adjustments } | null>;
 }
+
+export interface ImportSummary {
+  imported: number;
+  skipped: number;
+  failed: number;
+  ejected: boolean;
+  cancelled: boolean;
+}
+
+export const formatImportSummary = ({ imported, skipped, failed, ejected, cancelled }: ImportSummary) => {
+  const parts = [i18n.t('modals.importSettings.doneImported', { number: imported })];
+  if (skipped > 0) parts.push(i18n.t('modals.importSettings.doneSkipped', { number: skipped }));
+  if (failed > 0) parts.push(i18n.t('modals.importSettings.doneFailed', { number: failed }));
+  if (cancelled) parts.push(i18n.t('modals.importSettings.doneCancelled'));
+  if (ejected) parts.push(i18n.t('modals.importSettings.doneEjected'));
+  return parts.join(' · ');
+};
+
+const announceImport = (summary: ImportSummary) => {
+  const message = formatImportSummary(summary);
+  if (summary.failed > 0 || summary.cancelled) toast.warning(message);
+  else toast.success(message);
+};
 
 export function useTauriListeners({
   refreshAllFolderTrees,
@@ -518,9 +542,13 @@ export function useTauriListeners({
             progress: { current: event.payload.current, total: event.payload.total },
           });
       }),
-      listen('import-complete', () => {
+      listen<ImportSummary>('import-complete', (event) => {
         if (isEffectActive) {
-          useProcessStore.getState().setImportState({ status: Status.Success });
+          const { failed, cancelled } = event.payload;
+          useProcessStore
+            .getState()
+            .setImportState({ status: failed > 0 ? Status.Error : cancelled ? Status.Cancelled : Status.Success });
+          announceImport(event.payload);
           refs.current.refreshAllFolderTrees();
           const currentPath = useLibraryStore.getState().currentFolderPath;
           if (currentPath) {
@@ -531,7 +559,6 @@ export function useTauriListeners({
       listen('import-error', (event: any) => {
         if (isEffectActive)
           useProcessStore.getState().setImportState({
-            status: Status.Error,
             errorMessage: typeof event.payload === 'string' ? event.payload : 'Unknown error',
           });
       }),

@@ -35,6 +35,89 @@ export const confirmPermanentDelete = (message: string, remove: () => Promise<un
     },
   });
 
+export const pickImportFiles = async (): Promise<string[]> => {
+  const { supportedTypes, osPlatform } = useSettingsStore.getState();
+  const isAndroid = osPlatform === 'android';
+
+  try {
+    const nonRaw = supportedTypes?.nonRaw || [];
+    const raw = supportedTypes?.raw || [];
+    const video = isAndroid ? [] : supportedTypes?.video || [];
+
+    const expandExtensions = (exts: string[]) => {
+      return Array.from(new Set(exts.flatMap((ext) => [ext.toLowerCase(), ext.toUpperCase()])));
+    };
+
+    const processedNonRaw = expandExtensions(nonRaw);
+    const processedRaw = expandExtensions(raw);
+    const processedVideo = expandExtensions(video);
+    const allImageExtensions = [...processedNonRaw, ...processedRaw];
+    const allExtensions = [...allImageExtensions, ...processedVideo];
+
+    const typeFilters = isAndroid
+      ? []
+      : [
+          { name: 'All Supported Files', extensions: allExtensions },
+          { name: 'All Supported Images', extensions: allImageExtensions },
+          { name: 'RAW Images', extensions: processedRaw },
+          { name: 'Standard Images (JPEG, PNG, etc.)', extensions: processedNonRaw },
+          { name: 'Videos', extensions: processedVideo },
+          { name: 'All Files', extensions: ['*'] },
+        ];
+
+    const selected = await open({
+      filters: typeFilters,
+      multiple: true,
+      title: 'Select files to import',
+    });
+
+    if (!Array.isArray(selected) || selected.length === 0) return [];
+
+    const invalidExtensions = new Set<string>();
+    const allowedExtensions = new Set(allExtensions.map((e) => e.toLowerCase()));
+
+    const resolvedFiles = await Promise.all(
+      selected.map(async (path) => {
+        if (isAndroid) {
+          try {
+            return await invoke<string>('resolve_android_content_uri_name', { uriStr: path });
+          } catch (e) {
+            console.error('Failed to resolve URI:', e);
+            return path;
+          }
+        }
+        return path;
+      }),
+    );
+
+    const validFiles = selected.filter((_, index) => {
+      const ext = resolvedFiles[index].split('.').pop()?.toLowerCase() || 'unknown';
+      if (!allowedExtensions.has(ext)) {
+        invalidExtensions.add(`.${ext}`);
+        return false;
+      }
+      return true;
+    });
+
+    if (invalidExtensions.size > 0) {
+      const extList = Array.from(invalidExtensions).join(', ');
+      if (validFiles.length === 0) {
+        toast.error(`Unsupported file format(s) detected: ${extList}`);
+        return [];
+      }
+      toast.warning(`Skipped unsupported file format(s): ${extList}`);
+    }
+
+    return validFiles;
+  } catch (err) {
+    console.error('Failed to open file dialog for import:', err);
+    return [];
+  }
+};
+
+export const openImport = (targetPath: string | null) =>
+  useUIStore.getState().setUI({ importTargetFolder: targetPath, isImportModalOpen: true });
+
 export const transferFiles = (kind: JobKind.Copy | JobKind.Move, sourcePaths: string[], destinationFolder: string) =>
   useProcessStore
     .getState()
@@ -379,106 +462,21 @@ export function useFileOperations(
     }
   }, []);
 
-  const handleStartImport = useCallback(
-    async (settings: any) => {
-      const { importTargetFolder, importSourcePaths } = useUIStore.getState();
-      if (!importTargetFolder) return;
-      await startImportFiles(importSourcePaths, importTargetFolder, settings);
-    },
-    [startImportFiles],
-  );
-
   const handleImportClick = useCallback(
-    async (targetPath: string) => {
-      const { supportedTypes, osPlatform } = useSettingsStore.getState();
-      const { setUI } = useUIStore.getState();
-      const isAndroid = osPlatform === 'android';
-
-      try {
-        const nonRaw = supportedTypes?.nonRaw || [];
-        const raw = supportedTypes?.raw || [];
-        const video = isAndroid ? [] : supportedTypes?.video || [];
-
-        const expandExtensions = (exts: string[]) => {
-          return Array.from(new Set(exts.flatMap((ext) => [ext.toLowerCase(), ext.toUpperCase()])));
-        };
-
-        const processedNonRaw = expandExtensions(nonRaw);
-        const processedRaw = expandExtensions(raw);
-        const processedVideo = expandExtensions(video);
-        const allImageExtensions = [...processedNonRaw, ...processedRaw];
-        const allExtensions = [...allImageExtensions, ...processedVideo];
-
-        const typeFilters = isAndroid
-          ? []
-          : [
-              { name: 'All Supported Files', extensions: allExtensions },
-              { name: 'All Supported Images', extensions: allImageExtensions },
-              { name: 'RAW Images', extensions: processedRaw },
-              { name: 'Standard Images (JPEG, PNG, etc.)', extensions: processedNonRaw },
-              { name: 'Videos', extensions: processedVideo },
-              { name: 'All Files', extensions: ['*'] },
-            ];
-
-        const selected = await open({
-          filters: typeFilters,
-          multiple: true,
-          title: 'Select files to import',
+    async (targetPath: string | null) => {
+      if (useSettingsStore.getState().osPlatform !== 'android') {
+        openImport(targetPath);
+        return;
+      }
+      if (!targetPath) return;
+      const files = await pickImportFiles();
+      if (files.length > 0) {
+        await startImportFiles(files, targetPath, {
+          filenameTemplate: '{original_filename}',
+          organizeByDate: false,
+          dateFolderFormat: 'YYYY/MM-DD',
+          deleteAfterImport: false,
         });
-
-        if (Array.isArray(selected) && selected.length > 0) {
-          const invalidExtensions = new Set<string>();
-          const allowedExtensions = new Set(allExtensions.map((e) => e.toLowerCase()));
-
-          const resolvedFiles = await Promise.all(
-            selected.map(async (path) => {
-              if (isAndroid) {
-                try {
-                  return await invoke<string>('resolve_android_content_uri_name', { uriStr: path });
-                } catch (e) {
-                  console.error('Failed to resolve URI:', e);
-                  return path;
-                }
-              }
-              return path;
-            }),
-          );
-
-          const validFiles = selected.filter((originalPath, index) => {
-            const resolvedName = resolvedFiles[index];
-            const ext = resolvedName.split('.').pop()?.toLowerCase() || 'unknown';
-
-            if (!allowedExtensions.has(ext)) {
-              invalidExtensions.add(`.${ext}`);
-              return false;
-            }
-            return true;
-          });
-
-          if (invalidExtensions.size > 0) {
-            const extList = Array.from(invalidExtensions).join(', ');
-            if (validFiles.length === 0) {
-              toast.error(`Unsupported file format(s) detected: ${extList}`);
-              return;
-            }
-            toast.warning(`Skipped unsupported file format(s): ${extList}`);
-          }
-
-          if (isAndroid) {
-            const DEFAULT_IMPORT_SETTINGS = {
-              filenameTemplate: '{original_filename}',
-              organizeByDate: false,
-              dateFolderFormat: 'YYYY/MM-DD',
-              deleteAfterImport: false,
-            };
-            await startImportFiles(validFiles, targetPath, DEFAULT_IMPORT_SETTINGS);
-            return;
-          }
-
-          setUI({ importSourcePaths: validFiles, importTargetFolder: targetPath, isImportModalOpen: true });
-        }
-      } catch (err) {
-        console.error('Failed to open file dialog for import:', err);
       }
     },
     [startImportFiles],
@@ -516,7 +514,6 @@ export function useFileOperations(
     handleRenameFolder,
     handleSaveRename,
     handleRenameFiles,
-    handleStartImport,
     startImportFiles,
     handleImportClick,
     handlePasteFiles,

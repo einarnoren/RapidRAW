@@ -525,7 +525,6 @@ export interface UIState {
   isImportModalOpen: boolean;
   isCopyPasteSettingsModalOpen: boolean;
   importTargetFolder: string | null;
-  importSourcePaths: Array<string>;
   folderActionTarget: string | null;
 
   isCreateAlbumModalOpen: boolean;
@@ -619,7 +618,6 @@ export const useUIStore = create<UIState>((set, get) => ({
   isImportModalOpen: false,
   isCopyPasteSettingsModalOpen: false,
   importTargetFolder: null,
-  importSourcePaths: [],
   folderActionTarget: null,
   isCreateAlbumModalOpen: false,
   isCreateAlbumGroupModalOpen: false,

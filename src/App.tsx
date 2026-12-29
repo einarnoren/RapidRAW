@@ -517,7 +517,7 @@ function App() {
     handleRenameFolder,
     handleSaveRename,
     handleRenameFiles,
-    handleStartImport,
+    startImportFiles,
     handleImportClick,
     handlePasteFiles,
   } = useFileOperations(
@@ -1312,7 +1312,7 @@ function App() {
           handleCreateFolder={handleCreateFolder}
           handleRenameFolder={handleRenameFolder}
           handleSaveRename={handleSaveRename}
-          handleStartImport={handleStartImport}
+          startImportFiles={startImportFiles}
           handleSaveCollage={handleSaveCollage}
           handleCreateAlbumItem={handleCreateAlbumItem}
           handleRenameAlbumItem={handleRenameAlbumItem}

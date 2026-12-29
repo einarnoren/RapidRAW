@@ -20,6 +20,7 @@ import {
   SquareMousePointer,
   SlidersVertical,
   History,
+  HardDriveDownload,
   type LucideIcon,
 } from 'lucide-react';
 import { Orientation, Panel, PanelRegion } from '../../types/ui';
@@ -31,6 +32,8 @@ import {
   useUIStore,
 } from '../../store/useUIStore';
 import Resizer from '../ui/Resizer';
+import { useSettingsStore } from '../../store/useSettingsStore';
+import { openImport } from '../../hooks/useFileOperations';
 import type { ParseKeys, TFunction } from 'i18next';
 import { useShortcut } from '../../hooks/useShortcuts';
 import type { ShortcutAction } from '../../utils/keyboardUtils';
@@ -196,6 +199,27 @@ function PanelTab({ panel, region, side }: { panel: Panel; region: PanelRegion; 
   );
 }
 
+function ImportButton({ isVertical }: { isVertical: boolean }) {
+  const { t } = useTranslation();
+  const shortcut = useShortcut('import_photos');
+  const isAndroid = useSettingsStore((s) => s.osPlatform === 'android');
+  if (isAndroid) return null;
+
+  return (
+    <>
+      <div className={clsx('shrink-0 bg-surface', isVertical ? 'h-px w-5 my-1' : 'w-px h-5 mx-1')} />
+      <button
+        className="p-2 rounded-md shrink-0 text-text-secondary hover:bg-surface hover:text-text-primary transition-colors"
+        data-tooltip={t('modals.importSettings.importPhotos')}
+        onClick={() => openImport(null)}
+        {...shortcut}
+      >
+        <HardDriveDownload size={20} />
+      </button>
+    </>
+  );
+}
+
 function PanelSwitcher({
   region,
   side,
@@ -337,6 +361,7 @@ function PanelSwitcher({
           <PanelTab key={id} panel={id} region={region} side={side} />
         ))}
       </LayoutGroup>
+      {panels.includes(Panel.FolderTree) && <ImportButton isVertical={isVertical} />}
     </div>
   );
 }
